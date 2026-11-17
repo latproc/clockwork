@@ -5,13 +5,13 @@
 #include "symboltable.h"
 
 MachineShadowInstance::MachineShadowInstance(InstanceType instance_type)
-    : MachineInstance(instance_type), has_staged_state_(false) {
+    : MachineInstance(instance_type), ever_taught_(false), has_staged_state_(false) {
     shadow_machines.push_back(this);
 }
 
 MachineShadowInstance::MachineShadowInstance(CStringHolder name, const char *type,
                                              InstanceType instance_type)
-    : MachineInstance(name, type, instance_type), has_staged_state_(false) {
+    : MachineInstance(name, type, instance_type), ever_taught_(false), has_staged_state_(false) {
     shadow_machines.push_back(this);
 }
 
@@ -65,6 +65,7 @@ void MachineShadowInstance::applyStagedRemote(uint64_t authority) {
         has_staged_state_ = false;
         staged_state_.clear();
     }
+    ever_taught_ = true;
     endDeferredPropertyNotify();
 }
 

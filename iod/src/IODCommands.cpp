@@ -191,6 +191,9 @@ bool IODCommandSetStatus::run(std::vector<Value> &params) {
                     return true;
                 }
                 mi->setState(*s, auth, false); //Request the control to change state
+                if (shadow) {
+                    shadow->markTaught();
+                }
             }
             else {
                 SetStateActionTemplate ssat("SELF", state_name);
@@ -466,6 +469,9 @@ static bool deliverRemoteProperty(MachineInstance *m, const std::string &name, c
         }
         // Remember the default once, then apply this change immediately.
         shadow->rememberPropertyDefault(name);
+        // The peer has now actually delivered a value for this mirror; it is no
+        // longer a mirror that has never been taught.
+        shadow->markTaught();
     }
     if (use_authority) {
         return m->setValue(name, value, authority);

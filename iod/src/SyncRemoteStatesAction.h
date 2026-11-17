@@ -31,7 +31,10 @@ class Channel;
 class MachineInstance;
 
 struct SyncRemoteStatesActionTemplate : public ActionTemplate {
-    SyncRemoteStatesActionTemplate(Channel *channel, zmq::socket_t *socket);
+    // advance_handshake=false is a periodic refresh of an already ACTIVE channel:
+    // send the picture, but do not pull UPLOADING->DOWNLOADING or client->ACTIVE.
+    SyncRemoteStatesActionTemplate(Channel *channel, zmq::socket_t *socket,
+                                   bool advance_handshake = true);
     Action *factory(MachineInstance *mi) override;
     std::ostream &operator<<(std::ostream &out) const override {
         return out << "SyncRemoteStatesAction";
@@ -39,6 +42,7 @@ struct SyncRemoteStatesActionTemplate : public ActionTemplate {
     std::string trigger_event;
     Channel *chn;
     zmq::socket_t *sock;
+    bool advance_handshake_;
 };
 
 class SyncRemoteStatesActionInternals;
