@@ -149,6 +149,7 @@ static std::mutex g_cw_mirror_mu;
 static uint32_t g_ethercat_al_primary = 0;
 static uint32_t g_ethercat_al_all = 0;
 static bool g_ethercat_al_valid = false;
+static int g_activation_resets = 0;   // bounded master re-inits per activate
 
 // Map elc WC/data_valid to CW ETHERCAT_DOMAIN states.
 // Domain bus firewall: WC completeness is the isolation boundary — do not
@@ -1212,10 +1213,32 @@ void ECInterface::configureModules() {
             std::cerr << "Failed to apply ELC topology: ELC_TOPOLOGY_CONFIG is not set\n";
             return;
         }
+        // A slave whose CoE mailbox has not settled (EL2535 after a master
+        // re-init) makes the one-shot PDO assignment time out and stays in
+        // PREOP+ERROR. The transport contract requires a short settle and a
+        // bounded retry before giving up (client-slave-recovery.md section 3).
         std::vector<uint32_t> domain_ids;
-        int ret = elcApplyConfigFile(kernelBus.get(), topo, &domain_ids);
+        int ret = -1;
+        const int kConfigAttempts = 4;
+        for (int attempt = 1; attempt <= kConfigAttempts; ++attempt) {
+            if (attempt > 1) {
+                std::cerr << "ELC config retry " << attempt << "/" << kConfigAttempts
+                          << " after 500 ms\n";
+                usleep(500 * 1000);
+            } else {
+                usleep(300 * 1000);          // short settle after the scan
+            }
+            domain_ids.clear();
+            ret = elcApplyConfigFile(kernelBus.get(), topo, &domain_ids);
+            if (ret == 0) {
+                break;
+            }
+            std::cerr << "Failed to apply ELC topology config " << topo
+                      << " (attempt " << attempt << ", ret=" << ret << ")\n";
+        }
         if (ret != 0) {
-            std::cerr << "Failed to apply ELC topology config " << topo << " (" << ret << ")\n";
+            std::cerr << "ELC topology not applied after " << kConfigAttempts
+                      << " attempts; leaving the bus for STARTUP\n";
             return;
         }
         elcRegisterClockworkDomains(domain_ids);
@@ -1530,6 +1553,42 @@ bool ECInterface::activate() {
         // Non-null marker so existing domain checks pass.
         domain1 = reinterpret_cast<ec_domain_t *>(domain1_pd);
         data.setDataSize(dsz);
+        // Wait for the master FSM to configure every slave. A slave whose CoE
+        // mailbox is not ready (EL2535 after a master re-init) fails its PDO
+        // assignment and stays PREOP+ERROR; the master does not retry it.
+        // Re-initialise the whole master (close/reopen) and reapply the topology.
+        {
+            const int kMaxResets = 3;
+            bool all_op = false;
+            for (int i = 0; i < 80; ++i) {          // up to 8 s
+                check_slave_config_states();
+                if (g_ethercat_al_valid && g_ethercat_al_primary == 8) {
+                    all_op = true;
+                    break;
+                }
+                usleep(100 * 1000);
+            }
+            if (!all_op) {
+                ++g_activation_resets;
+                std::cerr << "ELC activate: slaves not OP after wait (al=0x" << std::hex
+                          << g_ethercat_al_primary << std::dec << ", reset "
+                          << g_activation_resets << "/" << kMaxResets << ")\n";
+                kernelBus->cycleDeactivate();
+                kernelBus->close();
+                active = false;
+                initialised = false;
+                if (g_activation_resets <= kMaxResets) {
+                    usleep(500 * 1000);
+                    init();
+                    configureModules();
+                    return activate();
+                }
+                std::cerr << "ELC activate: giving up after " << kMaxResets
+                          << " master re-inits; leaving the bus to STARTUP\n";
+                return false;
+            }
+            g_activation_resets = 0;
+        }
         // process_data is owned separately by ProcessData; do not alias domain1_pd.
         active = true;
         initialised = true;
