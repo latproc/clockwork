@@ -32,6 +32,7 @@
 #include <atomic>
 #include <cstddef>
 #include <errno.h>
+#include <fcntl.h>
 #include <fstream>
 #include <iomanip>
 #include <algorithm>
@@ -45,6 +46,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -149,7 +151,7 @@ static std::mutex g_cw_mirror_mu;
 static uint32_t g_ethercat_al_primary = 0;
 static uint32_t g_ethercat_al_all = 0;
 static bool g_ethercat_al_valid = false;
-static int g_activation_resets = 0;   // bounded master re-inits per activate
+static int g_master_reinits = 0;   // bounded master re-inits per STARTUP episode
 
 // Map elc WC/data_valid to CW ETHERCAT_DOMAIN states.
 // Domain bus firewall: WC completeness is the isolation boundary — do not
@@ -436,7 +438,91 @@ long ECInterface::default_tolerance = 1;
 static boost::recursive_mutex modules_mutex;
 std::vector<ECModule *> ECInterface::modules;
 
+// ---------------------------------------------------------------------------
+// Bounded slave recovery (kernel elc transport).
+//
+// IgH sets slave->error_flag when a slave's configuration fails and then skips
+// that slave forever. The documented client primitive is the per-slave state
+// request (EC_IOCTL_SLAVE_STATE, i.e. `ethercat states -p N OP`): it clears
+// error_flag and makes the master re-run that slave's whole configuration
+// chain — ecrt_master_reset() is the all-slave form. The elc transport owns
+// master 0 but does not wrap this ioctl, and its docs leave retry policy to
+// the client (client-slave-recovery.md §3), so iod issues it directly. The
+// request only sets requested_state and clears error_flag under master_sem;
+// it never writes the bus, so it is safe while elc cycles.
+//
+// Payloads mirror the IgH master UAPI (EC_IOCTL_TYPE 0xa4).
+#define IGH_IOCTL_TYPE 0xa4
+struct igh_slave_state_req {
+    uint16_t slave_position;
+    uint8_t al_state;
+};
+struct igh_slave_reg_req {
+    uint16_t slave_position;
+    uint8_t emergency;
+    uint16_t address;
+    size_t size;
+    uint8_t *data;
+};
+#define IGH_IOCTL_SLAVE_STATE _IOW(IGH_IOCTL_TYPE, 0x0b, struct igh_slave_state_req)
+#define IGH_IOCTL_SLAVE_REG_READ _IOWR(IGH_IOCTL_TYPE, 0x12, struct igh_slave_reg_req)
 
+namespace {
+const uint8_t kAlInit = 0x01;
+const uint8_t kAlPreop = 0x02;
+const uint8_t kAlOp = 0x08;
+// 0x0134: last AL status code — why the slave refused the transition.
+const uint16_t kAlStatusCodeReg = 0x0134;
+
+// Whole recovery episode: the per-slave OP re-requests plus the master
+// cycles, sized to stay well inside STARTUP's 60 s activate/preop timer.
+const int kRefusedSlaveOpTries = 3;      // per-slave OP re-requests, ~1 s apart
+const int kRefusedSlaveOpWaitMs = 1500;  // settle after each request
+const int kMasterReinits = 2;            // + the initial cycle = 3 master cycles
+const int kSlavesPreopWaitMs = 5000;     // required before a destructive re-config
+
+// activate() is reachable from the ecat thread (ACTIVATE_REQUEST) and from the
+// processing thread (ControlSystemMachine::enter_operational). Only one
+// recovery may tear the master down at a time; recursive so the retry chain
+// below (recover -> activate -> recover) re-enters on the same thread.
+std::recursive_mutex g_activation_mu;
+
+// Configured slaves of the primary domain only: an isolatable secondary
+// domain may legitimately be non-OP (see check_slave_config_states()).
+bool primaryConfigSlave(const ECModule *m) {
+    if (!m) {
+        return false;
+    }
+    return m->elc_domain_id == 0 ||
+           (g_primary_domain_id != 0 && m->elc_domain_id == g_primary_domain_id) ||
+           g_domains.empty();
+}
+
+int ighMasterOpen() {
+    return ::open("/dev/EtherCAT0", O_RDWR | O_CLOEXEC);
+}
+
+int ighSlaveRequestState(int fd, uint16_t position, uint8_t al_state) {
+    if (fd < 0) {
+        return -EBADF;
+    }
+    struct igh_slave_state_req req = {position, al_state};
+    return ::ioctl(fd, IGH_IOCTL_SLAVE_STATE, &req) == 0 ? 0 : -errno;
+}
+
+int ighSlaveAlStatusCode(int fd, uint16_t position, uint16_t *code) {
+    if (fd < 0 || !code) {
+        return -EBADF;
+    }
+    uint8_t raw[2] = {0, 0};
+    struct igh_slave_reg_req req = {position, 0, kAlStatusCodeReg, sizeof(raw), raw};
+    if (::ioctl(fd, IGH_IOCTL_SLAVE_REG_READ, &req) != 0) {
+        return -errno;
+    }
+    *code = static_cast<uint16_t>(raw[0] | (raw[1] << 8));
+    return 0;
+}
+} // namespace
 
 KernelEthercatBus* ECInterface::getKernelBus() { return kernelBus.get(); }
 
@@ -1471,10 +1557,16 @@ bool ECInterface::applyCyclePeriodUs(unsigned long period_us) {
 bool ECInterface::activate() {
     if (kernelBus && kernelBus->isOpen()) {
         // Already cyclic: further elc_cycle_activate → EBUSY. Treat as success
-        // so STARTUP/ENTER-op re-SEND activate does not spam the ecat path.
+        // so STARTUP/ENTER-op re-SEND activate does not spam the ecat path,
+        // but only while every configured slave is actually OP: IgH skips a
+        // slave whose configuration failed until someone re-requests its state.
         if (active) {
-            std::cerr << "ECInterface::activate: already active (noop)\n";
-            return true;
+            if (!g_ethercat_al_valid || kernelSlavesInState(1u << kAlOp)) {
+                g_master_reinits = 0;
+                std::cerr << "ECInterface::activate: already active (noop)\n";
+                return true;
+            }
+            return recoverRefusedSlaves();
         }
         // Prefer SYSTEM.CYCLE_DELAY (µs) so startup can use 250/500 µs without
         // waiting for a later set_period.
@@ -1553,42 +1645,19 @@ bool ECInterface::activate() {
         // Non-null marker so existing domain checks pass.
         domain1 = reinterpret_cast<ec_domain_t *>(domain1_pd);
         data.setDataSize(dsz);
-        // Wait for the master FSM to configure every slave. A slave whose CoE
-        // mailbox is not ready (EL2535 after a master re-init) fails its PDO
-        // assignment and stays PREOP+ERROR; the master does not retry it.
-        // Re-initialise the whole master (close/reopen) and reapply the topology.
-        {
-            const int kMaxResets = 3;
-            bool all_op = false;
-            for (int i = 0; i < 80; ++i) {          // up to 8 s
-                check_slave_config_states();
-                if (g_ethercat_al_valid && g_ethercat_al_primary == 8) {
-                    all_op = true;
-                    break;
-                }
-                usleep(100 * 1000);
-            }
-            if (!all_op) {
-                ++g_activation_resets;
-                std::cerr << "ELC activate: slaves not OP after wait (al=0x" << std::hex
-                          << g_ethercat_al_primary << std::dec << ", reset "
-                          << g_activation_resets << "/" << kMaxResets << ")\n";
-                kernelBus->cycleDeactivate();
-                kernelBus->close();
-                active = false;
-                initialised = false;
-                if (g_activation_resets <= kMaxResets) {
-                    usleep(500 * 1000);
-                    init();
-                    configureModules();
-                    return activate();
-                }
-                std::cerr << "ELC activate: giving up after " << kMaxResets
-                          << " master re-inits; leaving the bus to STARTUP\n";
-                return false;
-            }
-            g_activation_resets = 0;
+        // Wait for the master FSM to configure every primary-domain slave. A
+        // slave whose CoE mailbox is not ready (EL2535 after a master re-init)
+        // fails its PDO assignment and stays PREOP+ERROR; the master then skips
+        // it. Recover in place (per-slave OP re-request) before falling back to
+        // a bounded master cycle.
+        for (int i = 0; i < 80 && !kernelSlavesInState(1u << kAlOp); ++i) { // up to 8 s
+            usleep(100 * 1000);
         }
+        if (!kernelSlavesInState(1u << kAlOp)) {
+            logKernelSlavesNotOp("activate: not OP after cycle start");
+            return recoverRefusedSlaves();
+        }
+        g_master_reinits = 0;
         // process_data is owned separately by ProcessData; do not alias domain1_pd.
         active = true;
         initialised = true;
@@ -2897,6 +2966,169 @@ void ECInterface::check_slave_config_states(void) {
         }
     }
 #endif
+}
+
+// Refresh AL snapshots and report whether every configured slave of the
+// primary domain is in one of the AL states selected by al_mask (bit per AL).
+bool ECInterface::kernelSlavesInState(unsigned int al_mask) {
+    if (!(kernelBus && kernelBus->isOpen())) {
+        return false;
+    }
+    check_slave_config_states();
+    boost::recursive_mutex::scoped_lock lock(modules_mutex);
+    bool seen = false;
+    for (const ECModule *m : modules) {
+        if (!primaryConfigSlave(m)) {
+            continue;
+        }
+        seen = true;
+        const unsigned int al = m->slave_config_state.al_state & 0x0f;
+        if (((1u << al) & al_mask) == 0) {
+            return false;
+        }
+    }
+    return seen;
+}
+
+// One line per configured slave that is not OP: position, AL state, IgH error
+// flag and the slave's own AL status code (0x0134) — the code that separates
+// 0x001D "invalid output configuration" from a lost SM (0x001E).
+void ECInterface::logKernelSlavesNotOp(const char *reason) {
+    if (!(kernelBus && kernelBus->isOpen())) {
+        return;
+    }
+    check_slave_config_states();
+    const int fd = ighMasterOpen(); // best effort: AL status code only
+    boost::recursive_mutex::scoped_lock lock(modules_mutex);
+    for (const ECModule *m : modules) {
+        if (!m || m->slave_config_state.operational) {
+            continue;
+        }
+        const unsigned int al = m->slave_config_state.al_state & 0x0f;
+        if (al == kAlOp) {
+            continue;
+        }
+        struct elc_slave_info info = {};
+        const int info_ret = kernelBus->getSlaveInfo(m->position, &info);
+        uint16_t al_code = 0;
+        char code[16] = "?";
+        if (ighSlaveAlStatusCode(fd, m->position, &al_code) == 0) {
+            snprintf(code, sizeof(code), "0x%04x", al_code);
+        }
+        char buf[240];
+        snprintf(buf, sizeof(buf),
+                 "ECat recovery: %s: slave %u (%s) AL=0x%02x error=%s ALstatus=%s%s",
+                 reason, static_cast<unsigned>(m->position), m->name.c_str(), al,
+                 info_ret == 0 ? (info.error_flag ? "1" : "0") : "?", code,
+                 primaryConfigSlave(m) ? "" : " [secondary domain]");
+        std::cerr << buf << "\n";
+        MessageLog::instance()->add(buf);
+    }
+    if (fd >= 0) {
+        ::close(fd);
+    }
+}
+
+// Bounded in-process recovery for slaves the master refused. Returns true only
+// when every primary-domain slave is OP again.
+bool ECInterface::recoverRefusedSlaves() {
+    // STARTUP only: dropping the cycle and re-requesting OP is not safe once
+    // the cell is running (M_Startup op).
+    if (IOComponent::getHardwareState() == IOComponent::s_operational) {
+        std::cerr << "ECat recovery: refused - cell is op\n";
+        return false;
+    }
+    std::unique_lock<std::recursive_mutex> activation_guard(g_activation_mu, std::try_to_lock);
+    if (!activation_guard.owns_lock()) {
+        std::cerr << "ECat recovery: another activation is in progress\n";
+        return false;
+    }
+
+    // 1. Per-slave OP re-request (the `ethercat states -p N OP` call). IgH
+    //    clears error_flag and re-runs that slave's whole configuration chain;
+    //    the cycle keeps running, so no other slave is disturbed and outputs
+    //    are not dropped.
+    const int fd = ighMasterOpen();
+    if (fd < 0) {
+        std::cerr << "ECat recovery: /dev/EtherCAT0 unavailable (" << strerror(errno)
+                  << "); skipping per-slave OP re-request\n";
+    }
+    else {
+        for (int pass = 1; pass <= kRefusedSlaveOpTries; ++pass) {
+            check_slave_config_states();
+            int requested = 0;
+            {
+                boost::recursive_mutex::scoped_lock lock(modules_mutex);
+                for (ECModule *m : modules) {
+                    if (!primaryConfigSlave(m) || m->slave_config_state.operational) {
+                        continue;
+                    }
+                    const int r = ighSlaveRequestState(fd, m->position, kAlOp);
+                    if (r == 0) {
+                        ++requested;
+                    }
+                    else {
+                        std::cerr << "ECat recovery: OP request for slave " << m->position
+                                  << " failed: " << strerror(-r) << "\n";
+                    }
+                }
+            }
+            if (requested == 0) {
+                break; // nothing left to ask for
+            }
+            std::cerr << "ECat recovery: re-requested OP for " << requested << " slave(s), "
+                      << "pass " << pass << "/" << kRefusedSlaveOpTries << "\n";
+            for (int i = 0; i < kRefusedSlaveOpWaitMs / 100; ++i) {
+                usleep(100 * 1000);
+                if (kernelSlavesInState(1u << kAlOp)) {
+                    break;
+                }
+            }
+            if (kernelSlavesInState(1u << kAlOp)) {
+                ::close(fd);
+                std::cerr << "ECat recovery: slaves OP after OP re-request\n";
+                MessageLog::instance()->add("ECat recovery: slaves OP after OP re-request");
+                g_master_reinits = 0;
+                return true;
+            }
+            logKernelSlavesNotOp("activate: still not OP after OP re-request");
+        }
+        ::close(fd);
+    }
+
+    // 2. Bounded master cycle: the operator's stop / wait-for-PREOP / start,
+    //    in process. Requesting OP only after every slave is back in PREOP is
+    //    the precondition that makes IgH's destructive PDO-assignment sweep
+    //    succeed (it zeroes 0x1C1x:00 and gives the mailbox one 1000 ms try).
+    if (g_master_reinits >= kMasterReinits) {
+        std::cerr << "ECat recovery: giving up after " << kMasterReinits
+                  << " master re-inits; leaving the bus stopped in PREOP\n";
+        MessageLog::instance()->add("ECat recovery: giving up; bus left in PREOP");
+        deactivate();
+        configureModules();
+        return false;
+    }
+    ++g_master_reinits;
+    std::cerr << "ECat recovery: master re-init " << g_master_reinits << "/" << kMasterReinits
+              << "\n";
+    deactivate();
+    kernelBus->close();
+    initialised = false;
+    usleep(500 * 1000);
+    init();
+    if (!(kernelBus && kernelBus->isOpen())) {
+        std::cerr << "ECat recovery: cannot reopen the elc master; STARTUP stays in preop\n";
+        return false;
+    }
+    configureModules();
+    const unsigned int preop_mask = (1u << kAlInit) | (1u << kAlPreop);
+    for (int i = 0; i < kSlavesPreopWaitMs / 100 && !kernelSlavesInState(preop_mask); ++i) {
+        usleep(100 * 1000);
+    }
+    if (!kernelSlavesInState(preop_mask)) {
+        logKernelSlavesNotOp("activate: not PREOP before re-activate");
+    }
+    return activate();
 }
 
 bool ECInterface::start() {

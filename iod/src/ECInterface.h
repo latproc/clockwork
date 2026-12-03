@@ -209,6 +209,17 @@ class ECInterface {
 
     bool initialiseKernelTransport();  // open kernel bus for discovery + SDO
     KernelEthercatBus* getKernelBus();
+    /** Kernel transport: true when every configured primary-domain slave is in
+     *  one of the AL states selected by al_mask (bit per AL state). */
+    bool kernelSlavesInState(unsigned int al_mask);
+    /** Kernel transport: log one line per non-OP slave (AL, error flag, AL status). */
+    void logKernelSlavesNotOp(const char *reason);
+    /**
+     * Kernel transport: bounded recovery of slaves the master refused. Re-requests
+     * OP per slave, then re-inits the master with a PREOP wait. True only when the
+     * primary-domain slaves are OP again; only called from the STARTUP activate path.
+     */
+    bool recoverRefusedSlaves();
 
     uint32_t getReferenceTime();
     void setReferenceTime(uint32_t now);
