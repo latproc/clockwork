@@ -2968,6 +2968,7 @@ void ECInterface::check_slave_config_states(void) {
 #endif
 }
 
+#ifndef EC_SIMULATOR
 // Refresh AL snapshots and report whether every configured slave of the
 // primary domain is in one of the AL states selected by al_mask (bit per AL).
 bool ECInterface::kernelSlavesInState(unsigned int al_mask) {
@@ -3130,6 +3131,8 @@ bool ECInterface::recoverRefusedSlaves() {
     }
     return activate();
 }
+
+#endif // !EC_SIMULATOR
 
 bool ECInterface::start() {
 #ifdef ETHERCATD
