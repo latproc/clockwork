@@ -1974,6 +1974,9 @@ void Channel::sendPropertyChange(MachineInstance *machine, const Value &key, con
     while (iter != all->end()) {
         Channel *chn = (*iter).second;
         iter++;
+        if (!chn->definition()) {
+            continue;
+        }
         if (!chn->definition()->hasFeature(ChannelDefinition::ReportPropertyChanges)) {
             continue;
         }
@@ -2080,6 +2083,9 @@ void Channel::sendPropertyChanges(MachineInstance *machine) {
     while (iter != all->end()) {
         Channel *chn = (*iter).second;
         iter++;
+        if (!chn->definition()) {
+            continue;
+        }
         bool do_modbus = chn->definition()->hasFeature(ChannelDefinition::ReportModbusUpdates);
         bool do_properties =
             chn->definition()->hasFeature(ChannelDefinition::ReportPropertyChanges);
@@ -2250,6 +2256,9 @@ void Channel::sendModbusUpdate(MachineInstance *machine, const std::string &prop
     while (iter != all->end()) {
         Channel *chn = (*iter).second;
         iter++;
+        if (!chn->definition()) {
+            continue;
+        }
         if (chn->current_state == ChannelImplementation::DISCONNECTED) {
             continue;
         }
@@ -2293,6 +2302,9 @@ void Channel::sendStateChange(MachineInstance *machine, std::string new_state, u
     while (iter != all->end()) {
         Channel *chn = (*iter).second;
         iter++;
+        if (!chn->definition()) {
+            continue;
+        }
         if (chn->current_state == ChannelImplementation::DISCONNECTED) {
             continue;
         }
