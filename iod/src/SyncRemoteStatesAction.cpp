@@ -43,16 +43,19 @@ class SyncRemoteStatesActionInternals {
 
     enum MessageState { e_sending, e_receiving, e_done } message_state;
     enum ProcessState { ps_init, ps_sending_messages, ps_waiting_ack } process_state;
+    // False for a periodic picture refresh on an already ACTIVE channel.
+    bool advance_handshake;
 
     SyncRemoteStatesActionInternals()
         : header(MessageHeader::SOCK_CW, MessageHeader::SOCK_CHAN, false), iter(0), chn(0), sock(0),
-          message_state(e_sending), process_state(ps_init) {
+          message_state(e_sending), process_state(ps_init), advance_handshake(true) {
         //(ChannelInternals::SOCK_CHAN, ChannelInternals::SOCK_CHAN, true);
     }
 };
 
-SyncRemoteStatesActionTemplate::SyncRemoteStatesActionTemplate(Channel *channel, zmq::socket_t *s)
-    : chn(channel), sock(s) {}
+SyncRemoteStatesActionTemplate::SyncRemoteStatesActionTemplate(Channel *channel, zmq::socket_t *s,
+                                                               bool advance_handshake)
+    : chn(channel), sock(s), advance_handshake_(advance_handshake) {}
 
 SyncRemoteStatesAction::SyncRemoteStatesAction(MachineInstance *mi,
                                                SyncRemoteStatesActionTemplate &t)
@@ -60,6 +63,7 @@ SyncRemoteStatesAction::SyncRemoteStatesAction(MachineInstance *mi,
     internals = new SyncRemoteStatesActionInternals;
     internals->sock = t.sock;
     internals->chn = t.chn;
+    internals->advance_handshake = t.advance_handshake_;
 }
 
 Action::Status SyncRemoteStatesAction::execute() {
@@ -125,6 +129,17 @@ Action::Status SyncRemoteStatesAction::execute() {
             if (!internals->iter) { // finished sending messages
                 if (internals->process_state ==
                     SyncRemoteStatesActionInternals::ps_sending_messages) {
+                    if (!internals->advance_handshake) {
+                        // Periodic picture refresh: everything was sent with
+                        // needReply(false), so there is no handshake to finish
+                        // and no ack to wait for. Sending "done" here would ask
+                        // a peer that is already ACTIVE for a reply it has no
+                        // reason to send, and leave this action Running.
+                        status = Complete;
+                        result_str = "OK";
+                        owner->stop(this);
+                        return status;
+                    }
                     internals->header.dest = MessageHeader::SOCK_CTRL;
                     internals->header.source = MessageHeader::SOCK_CTRL;
                     internals->header.needReply(true);

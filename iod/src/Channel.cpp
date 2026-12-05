@@ -223,7 +223,8 @@ Channel::Channel(const std::string &ch_name, const std::string &type)
       connections(0), aborted(false), started_(false), cmd_client(0), cmd_server(0),
       last_throttled_send(0), does_monitor(false), does_share(false), does_update(false),
       last_client_status_send_us_(0), pending_client_status_(false),
-      active_status_first_us_(0), active_status_last_us_(0), last_shadow_reconcile_us_(0) {
+      active_status_first_us_(0), active_status_last_us_(0), last_shadow_reconcile_us_(0),
+      last_shadow_assert_us_(0), shadow_untaught_reported_(false) {
     internals = new ChannelInternals();
     if (all == nullptr) {
         all = new std::map<std::string, Channel *>;
@@ -605,6 +606,10 @@ Action::Status Channel::setState(const State &new_state, uint64_t authority, boo
         // Check liveness on the next housekeeping pass rather than waiting out
         // the reconcile interval.
         last_shadow_reconcile_us_ = 0;
+        // And re-assert our own picture straight away: a mirror that missed this
+        // handshake's picture is corrected now, not one period later.
+        last_shadow_assert_us_ = 0;
+        shadow_untaught_reported_ = false;
     }
     return res;
 }
@@ -912,8 +917,8 @@ Channel *ChannelDefinition::instantiate(unsigned int port) {
     return chn;
 }
 
-Value ChannelDefinition::getValue(const char *property) {
-    std::map<std::string, Value>::iterator iter = options.find(property);
+Value ChannelDefinition::getValue(const char *property) const {
+    std::map<std::string, Value>::const_iterator iter = options.find(property);
     if (iter == options.end()) {
         return SymbolTable::Null;
     }
@@ -2731,27 +2736,111 @@ void Channel::reconcileShadows() {
     last_shadow_reconcile_us_ = now;
 
     std::list<std::string> reenabled;
-    forEachOwnedShadow([this, &reenabled](MachineShadowInstance *ms, uint64_t) {
-        if (ms->enabled()) {
+    std::list<std::string> untaught;
+    forEachOwnedShadow([this, &reenabled, &untaught](MachineShadowInstance *ms, uint64_t) {
+        if (!ms->enabled()) {
+            reenabled.push_back(ms->getName());
+            // The same action enableShadows() queues: it resolves the name and enables.
+            EnableActionTemplate ea(ms->getName().c_str());
+            enqueueAction(ea.factory(ms));
             return;
         }
-        reenabled.push_back(ms->getName());
-        // The same action enableShadows() queues: it resolves the name and enables.
-        EnableActionTemplate ea(ms->getName().c_str());
-        enqueueAction(ea.factory(ms));
+        if (!ms->everTaught()) {
+            // Enabled, so it accepts what arrives, but no state has ever reached
+            // it: it is sitting on its machine INITIAL state, which is neither the
+            // interface default nor the peer's value.
+            untaught.push_back(ms->getName());
+        }
     });
 
-    if (reenabled.empty()) {
+    if (!reenabled.empty()) {
+        std::stringstream ss;
+        ss << "Channel " << channel_name << " is ACTIVE; re-enabling disabled mirror(s):";
+        for (const std::string &n : reenabled) {
+            ss << " " << n;
+        }
+        MessageLog::instance()->add(ss.str().c_str());
+        DBG_CHANNELS << ss.str() << "\n";
+        modified();
+    }
+
+    if (!untaught.empty() && !shadow_untaught_reported_) {
+        // One line per handshake, bounded by the number of mirrors. This is the
+        // line whose absence left a stale mirror invisible for hours: the link
+        // reports ACTIVE/ok the whole time.
+        shadow_untaught_reported_ = true;
+        std::stringstream ss;
+        ss << "Channel " << channel_name
+           << " is ACTIVE but mirror(s) have never received a state from the peer:";
+        for (const std::string &n : untaught) {
+            ss << " " << n;
+        }
+        MessageLog::instance()->add(ss.str().c_str());
+        DBG_CHANNELS << ss.str() << "\n";
+    }
+}
+
+uint64_t Channel::shadowResyncPeriodUs() const {
+    // OPTION shadow_resync <seconds>; 0 disables the periodic re-assert.
+    if (!definition()) {
+        return shadow_resync_default_us_;
+    }
+    int64_t secs = 0;
+    Value v = definition()->getValue("shadow_resync");
+    if (!v.asInteger(secs) || secs < 0) {
+        return shadow_resync_default_us_;
+    }
+    return static_cast<uint64_t>(secs) * 1000000ull;
+}
+
+// A mirror is reconciled on exactly two occasions: the channel entering ACTIVE,
+// and a live state/property change at the owner. An owner that holds its value
+// for hours (a block flag that stays off, a guard that stays true) therefore
+// never re-teaches a mirror that missed the handshake picture -- which is how a
+// mirror stays wrong for a day while the channel reports ACTIVE.
+//
+// Re-assert this channel's own picture slowly. It is idempotent and silent at
+// the receiving end: setState() returns immediately for an identical state and
+// setValue() reports "already the same" without notifying anyone, so there are
+// no sampler rows and no dependant wake-ups.
+bool Channel::shadowResyncDue(uint64_t now) const {
+    if (!definition() || current_state != ChannelImplementation::ACTIVE) {
+        return false;
+    }
+    if (definition()->isPublisher()) {
+        return false;
+    }
+    const uint64_t period = shadowResyncPeriodUs();
+    if (period == 0) {
+        return false;
+    }
+    if (last_shadow_assert_us_ == 0) {
+        // Nothing sent yet since entering ACTIVE (the entry clears the stamp).
+        return true;
+    }
+    return now - last_shadow_assert_us_ >= period;
+}
+
+void Channel::assertShadowStates() {
+    const uint64_t now = nowMicrosecs();
+    if (!shadowResyncDue(now)) {
         return;
     }
-    std::stringstream ss;
-    ss << "Channel " << channel_name << " is ACTIVE; re-enabling disabled mirror(s):";
-    for (const std::string &n : reenabled) {
-        ss << " " << n;
+    // One picture in flight at a time: the handshake path uses this same action.
+    if (executingCommand()) {
+        return;
     }
-    MessageLog::instance()->add(ss.str().c_str());
-    DBG_CHANNELS << ss.str() << "\n";
-    modified();
+    if (!cmd_client) {
+        // No command socket to send on. A channel that reaches ACTIVE has one;
+        // without it there will never be a send, so do not retry every pass.
+        last_shadow_assert_us_ = now;
+        return;
+    }
+    last_shadow_assert_us_ = now;
+    // Drop the actions that pull a handshake forward (UPLOADING->DOWNLOADING,
+    // client->ACTIVE): this is a refresh, not a handshake.
+    SyncRemoteStatesActionTemplate srsat(this, cmd_client, false);
+    enqueueAction(srsat.factory(this));
 }
 
 static void applyOneStagedShadow(MachineShadowInstance *ms, uint64_t authority) {
@@ -2938,6 +3027,15 @@ void Channel::setupShadows() {
         }
     }
 
+    // An in-process tree rebuild recreates every mirror. If this channel is
+    // already ACTIVE no transition follows, so new mirrors would stay disabled
+    // and untaught. Re-check both on the next housekeeping pass.
+    if (current_state == ChannelImplementation::ACTIVE) {
+        last_shadow_reconcile_us_ = 0;
+        last_shadow_assert_us_ = 0;
+        shadow_untaught_reported_ = false;
+    }
+
     //- TBD should this only subscribe if channel monitors a machine?
 }
 
@@ -3036,6 +3134,7 @@ void Channel::handleChannels() {
         chn->setupFilters();
         chn->checkCommunications();
         chn->reconcileShadows();
+        chn->assertShadowStates();
         if (chn->throttledItemsReady(now)) {
             chn->sendThrottledUpdates();
         }

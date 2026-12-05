@@ -37,9 +37,18 @@ class MachineShadowInstance : public MachineInstance {
     void applyStagedRemote(uint64_t authority);
     void revertShadowToDefaults(uint64_t authority);
 
+    // True once a state or property has actually arrived from the peer while this
+    // mirror's channel was ACTIVE. A mirror that has never been taught sits on its
+    // machine INITIAL state (not the interface INITIAL), so it is neither the
+    // fail-safe default nor live, and nothing else in the tree can tell. The
+    // channel reports these by name instead of leaving them to be found by hand.
+    bool everTaught() const { return ever_taught_; }
+    void markTaught() { ever_taught_ = true; }
+
     friend class MachineInstanceFactory;
 
   private:
+    bool ever_taught_;
     bool has_staged_state_;
     std::string staged_state_;
     std::map<std::string, Value> staged_properties_;

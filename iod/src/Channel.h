@@ -137,7 +137,7 @@ class ChannelDefinition : public MachineClass, public ChannelImplementation {
     const std::string &getKey() { return psk; }
     const std::string &getVersion() { return version; }
 
-    Value getValue(const char *property);
+    Value getValue(const char *property) const;
 
   private:
     static std::map<std::string, ChannelDefinition *> *all;
@@ -280,6 +280,18 @@ class Channel : public MachineInstance, public ChannelImplementation {
     // been left disabled (a transition that enables them may never run again).
     // Throttled internally; safe to call from the housekeeping loop.
     void reconcileShadows();
+    // Re-send this channel's own state/property picture while ACTIVE, whether or
+    // not anything changed locally. A mirror is reconciled on exactly two
+    // occasions (channel ACTIVE, and a live change at the owner), so an owner
+    // that holds its value for days leaves a mirror that missed the handshake
+    // stale forever. Re-asserting is silent at the receiving end (setState is a
+    // no-op on an identical state, setValue reports "already the same"), so the
+    // cost is a few hundred bytes per period and no sampler rows.
+    // Throttled internally: safe to call every housekeeping pass.
+    void assertShadowStates();
+    // Is a fresh picture due at `now`? Exposed so the throttle can be tested.
+    bool shadowResyncDue(uint64_t now) const;
+    uint64_t shadowResyncPeriodUs() const;
     void forEachOwnedShadow(const std::function<void(MachineShadowInstance *, uint64_t)> &op);
     void startServer(
         ProtocolType proto = eZMQ); // used by shared (publish/subscribe) and one-to-one channels
@@ -407,6 +419,11 @@ class Channel : public MachineInstance, public ChannelImplementation {
     // (an enabled() test per owned mirror), but not free, so it is periodic.
     uint64_t last_shadow_reconcile_us_;
     static const uint64_t shadow_reconcile_interval_us_ = 5000000; // 5 s
+    // Periodic re-assert of this channel's own picture (see assertShadowStates).
+    uint64_t last_shadow_assert_us_;
+    // One report per handshake, not one per housekeeping pass.
+    bool shadow_untaught_reported_;
+    static const uint64_t shadow_resync_default_us_ = 30000000; // 30 s
 
     friend class SyncRemoteStatesAction;
     friend class ChannelDefinition;
